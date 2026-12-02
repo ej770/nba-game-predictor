@@ -1,6 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const scheduleRoot = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba";
+const league = $("league");
+const root = sport => "https://site.api.espn.com/apis/site/v2/sports/basketball/" + sport;
 const modelURL = "https://raw.githubusercontent.com/ej770/nba-game-predictor/web-data/score-forecasts.json";
 const dateInEast = d => new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(d);
 const day = $("day");
@@ -37,10 +38,10 @@ function forecastText(estimate, home, away, line) {
   }
   return text;
 }
-function recent(team, year, tip) {
-  const key = team.id + "/" + year;
+function recent(team, year, tip, sport) {
+  const key = sport + "/" + team.id + "/" + year;
   if (!schedules.has(key)) {
-    const request = json(scheduleRoot+"/teams/"+encodeURIComponent(team.id)+"/schedule?season="+year+"&seasontype=2")
+    const request = json(root(sport)+"/teams/"+encodeURIComponent(team.id)+"/schedule?season="+year+"&seasontype=2")
       .catch(error => { schedules.delete(key); throw error; });
     schedules.set(key, request);
   }
@@ -60,14 +61,17 @@ function recent(team, year, tip) {
       if (a>0 && b>0) pairs.push([a,b]);
       if (pairs.length===10) break;
     }
-    if (!pairs.length) return null;
+    if (pairs.length < (sport === "nba" ? 1 : 3)) return null;
     return [0,1].map(i=>pairs.reduce((total,p)=>total+p[i],0)/pairs.length);
   });
 }
 function render() {
+  $("k-games").textContent=games.length;
+  $("k-live").textContent=games.filter(g=>g.state==="in").length;
+  $("k-strong").textContent=league.value==="nba" ? games.filter(g=>Number.isFinite(g.p)&&Math.max(g.p,1-g.p)>=.70).length : "—";
   const board = $("games"); board.replaceChildren();
   const visible = games.filter(g => filter==="all" || (filter==="live" ? g.state==="in" : Number.isFinite(g.p) && Math.max(g.p,1-g.p)>=.70));
-  if (!visible.length) {board.append(node("div", games.length ? "No games match this filter." : "No NBA games scheduled for this date.","empty"));return;}
+  if (!visible.length) {board.append(node("div", games.length ? "No games match this filter." : "No games scheduled for this date.","empty"));return;}
   for (const g of visible) {
     const card=node("article",null,"card"), top=node("div",null,"cardtop");
     top.append(node("span",g.state==="in" ? "LIVE" : g.state==="post" ? "FINAL" : "MATCHUP"),node("span",g.detail));card.append(top);
@@ -82,7 +86,8 @@ function render() {
       const conf=Math.max(g.p,1-g.p);
       box.append(node("b",g.p===.5 ? "Even matchup" : (g.p>.5 ? g.home : g.away).team.abbreviation+" · "+(100*conf).toFixed(1)+"%"),node("div",g.source+" · pre-game","sub"));
       const bar=node("div",null,"track"), fill=node("i");fill.style.width=(100*conf)+"%";bar.append(fill);box.append(bar);
-    } else box.append(node("span",g.loading ? "Loading prediction…" : "Pre-game prediction unavailable","sub"));
+    } else if(g.est) box.append(node("b",g.est.home===g.est.away ? "Even matchup" : "Projected winner · "+(g.est.home>g.est.away ? g.home : g.away).team.abbreviation));
+    else box.append(node("span",g.loading ? "Loading prediction…" : "Pre-game prediction unavailable","sub"));
     if(g.est && g.state!=="pre") box.append(node("div","Projected score · "+Math.round(g.est.away)+" – "+Math.round(g.est.home),"sub"));
     if (g.est) box.append(node("p", forecastText(g.est, g.home.team.abbreviation, g.away.team.abbreviation, g.line), "sub"));
     card.append(box);board.append(card);
@@ -90,17 +95,18 @@ function render() {
 }
 async function loadBoard() {
   const run=++generation;
-  const selected=day.value;
+  const selected=day.value, sport=league.value;
+  for(const id of ["k-games","k-live","k-strong"]) $(id).textContent="—";
   if(!selected) return;
   $("status").textContent="Loading scoreboard…"; $("games").replaceChildren(); games=[];
-  const model = modelLoaded ? Promise.resolve() : json(modelURL).catch(()=>json(modelURL.replace("score-forecasts","season-picks"))).then(data=>{modelRows=data;modelLoaded=true;}).catch(()=>{});
+  const model = sport!=="nba" || modelLoaded ? Promise.resolve() : json(modelURL).catch(()=>json(modelURL.replace("score-forecasts","season-picks"))).then(data=>{modelRows=data;modelLoaded=true;}).catch(()=>{});
   try {
-    const data=await json(scheduleRoot+"/scoreboard?dates="+selected.replaceAll("-",""));
+    const data=await json(root(sport)+"/scoreboard?dates="+selected.replaceAll("-","")+(sport==="nba"?"":"&groups=50&limit=500"));
     if(run!==generation) return;
     if(!Array.isArray(data.events)) throw new Error("Invalid scoreboard");
     const list=data.events.map(e=>{
       const c=e.competitions[0], status=c.status, state=status.type.state;
-      return {id:e.id,line:state === "pre" ? Number(c.odds?.[0]?.overUnder) : NaN,year:e.season.year, regular:e.season.type===2,tip:e.date,state,
+      return {id:e.id,line:state === "pre" ? Number(c.odds?.[0]?.overUnder) : NaN,year:e.season.year, regular:e.season.type===2 || (sport!=="nba" && e.season.type===3),tip:e.date,state,
         detail:state==="pre" && status.type.name==="STATUS_SCHEDULED" ? new Date(e.date).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",timeZoneName:"short"}) : status.type.shortDetail,
         home:c.competitors.find(s=>s.homeAway==="home"),away:c.competitors.find(s=>s.homeAway==="away"),loading:true};
     }).filter(g=>g.home && g.away);
@@ -108,9 +114,12 @@ async function loadBoard() {
     $("status").textContent=list.length+" games · ESPN scoreboard · Updated "+new Date().toLocaleTimeString([],{hour:"numeric",minute:"2-digit"});
     await Promise.all(list.map(async g=>{
       if(g.regular) {
-        const [stats] = await Promise.all([Promise.all([recent(g.away.team,g.year,g.tip),recent(g.home.team,g.year,g.tip)]).catch(()=>[]), model]);
-        if(stats.length===2 && stats.every(Boolean)) g.est=estimate(...stats[0],...stats[1]);
-        const original=modelRows[g.id];
+        const [stats] = await Promise.all([Promise.all([recent(g.away.team,g.year,g.tip,sport),recent(g.home.team,g.year,g.tip,sport)]).catch(()=>[]), model]);
+        if(stats.length===2 && stats.every(Boolean)) {
+          const [away,home]=stats;
+          g.est=sport==="nba" ? estimate(...away,...home) : {home:(home[0]+away[1])/2,away:(away[0]+home[1])/2};
+        }
+        const original=sport==="nba" ? modelRows[g.id] : null;
         const probability = original?.p ?? original;
         if (Number.isFinite(original?.home) && Number.isFinite(original?.away)) g.est=original;
         if(Number.isFinite(probability)&&probability>=0&&probability<=1){g.p=probability;g.source="Repository model";}
@@ -141,6 +150,12 @@ document.querySelectorAll("[data-filter]").forEach(b=>b.onclick=()=>{
   if(games.length)render();
 });
 $("refresh").onclick=()=>{schedules.clear();modelLoaded=false;loadBoard();};
+league.onchange=()=>{
+  const strong=document.querySelector('[data-filter="strong"]');
+  strong.hidden=league.value!=="nba";
+  if(strong.hidden && filter==="strong") document.querySelector('[data-filter="all"]').click();
+  loadBoard();
+};
 day.onchange=loadBoard;$("sim").oninput=simulate;
 window.addEventListener("hashchange",route);route();simulate();loadBoard();
 setInterval(()=>{if(!document.hidden && !$("board").hidden && day.value===dateInEast(new Date()))loadBoard();},60000);
